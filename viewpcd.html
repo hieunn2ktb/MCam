@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PCD 3D Viewer - Lidar Data</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111827; color: white; font-family: sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; }
+        
+        /* Loading Spinner */
+        .loader {
+            border: 4px solid rgba(255, 255, 255, 0.1);
+            border-left-color: #3b82f6;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+        /* Custom Scrollbar cho UI */
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }
+    </style>
+    
+    <!-- Import Three.js và OrbitControls -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.150.1/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.150.1/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <!-- Vùng chứa 3D Canvas -->
+    <div id="canvas-container"></div>
+
+    <!-- Vùng kéo thả file (hiển thị khi chưa có file) -->
+    <div id="drop-zone" class="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/80 backdrop-blur-sm z-50 transition-all duration-300">
+        <div class="border-2 border-dashed border-blue-500 rounded-2xl p-12 text-center bg-gray-800/50 shadow-2xl max-w-lg w-full">
+            <svg class="mx-auto h-16 w-16 text-blue-400 mb-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+            </svg>
+            <h2 class="text-2xl font-bold mb-2">Xem File PCD Lidar</h2>
+            <p class="text-gray-400 mb-6">Kéo thả file .pcd của bạn vào đây<br>hoặc nhấn nút bên dưới để chọn file.</p>
+            <input type="file" id="file-input" accept=".pcd" class="hidden" />
+            <button onclick="document.getElementById('file-input').click()" class="bg-blue-600 hover:bg-blue-500 text-white font-semibold py-2 px-6 rounded-lg shadow-lg transition-colors">
+                Chọn File
+            </button>
+        </div>
+    </div>
+
+    <!-- Màn hình chờ Load -->
+    <div id="loading-screen" class="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/90 z-40 hidden">
+        <div class="loader mb-4"></div>
+        <p class="text-lg font-medium text-blue-400" id="loading-text">Đang đọc dữ liệu Point Cloud...</p>
+    </div>
+
+    <!-- Bảng điều khiển UI (hiển thị sau khi load xong) -->
+    <div id="controls-panel" class="absolute top-4 left-4 bg-gray-800/90 backdrop-blur border border-gray-700 p-5 rounded-xl shadow-2xl z-30 hidden w-80">
+        <h3 class="text-lg font-bold mb-1 border-b border-gray-700 pb-2">Thông tin Point Cloud</h3>
+        <div class="text-sm text-gray-300 mb-4 mt-2 space-y-1">
+            <p>Số điểm: <span id="info-points" class="font-mono text-blue-400 font-bold">0</span></p>
+            <p>Định dạng: <span id="info-type" class="font-mono text-green-400">Binary</span></p>
+        </div>
+
+        <h3 class="text-sm font-semibold mb-2 text-gray-400 uppercase tracking-wider">Hiển thị</h3>
+        
+        <div class="mb-4">
+            <label class="block text-sm mb-1">Kích thước hạt (Point Size): <span id="size-val">0.05</span></label>
+            <input type="range" id="size-slider" min="0.01" max="0.5" step="0.01" value="0.05" class="w-full accent-blue-500">
+        </div>
+
+        <div class="mb-4">
+            <label class="block text-sm mb-1">Chế độ tô màu (Color Map):</label>
+            <select id="color-mode" class="w-full bg-gray-900 border border-gray-600 rounded p-2 text-sm focus:outline-none focus:border-blue-500">
+                <option value="z">Theo độ cao (Z-Axis)</option>
+                <option value="reflectance">Theo độ phản xạ (Reflectance)</option>
+                <option value="solid">Màu đơn sắc (Trắng)</option>
+            </select>
+        </div>
+
+        <button id="btn-reset-cam" class="w-full bg-gray-700 hover:bg-gray-600 text-white text-sm py-2 rounded transition-colors mt-2 border border-gray-600">
+            Đặt lại Camera (Center)
+        </button>
+        
+        <button id="btn-close" class="w-full bg-red-900/50 hover:bg-red-800/80 text-red-200 text-sm py-2 rounded transition-colors mt-2 border border-red-800/50">
+            Đóng File
+        </button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- GLOBAL VARIABLES ---
+        let scene, camera, renderer, controls;
+        let pointCloud = null;
+        let parsedData = null; // Store positions and raw attributes for fast color switching
+
+        // DOM Elements
+        const dropZone = document.getElementById('drop-zone');
+        const fileInput = document.getElementById('file-input');
+        const loadingScreen = document.getElementById('loading-screen');
+        const controlsPanel = document.getElementById('controls-panel');
+        const sizeSlider = document.getElementById('size-slider');
+        const sizeVal = document.getElementById('size-val');
+        const colorMode = document.getElementById('color-mode');
+
+        // --- INIT THREE.JS ---
+        function init() {
+            const container = document.getElementById('canvas-container');
+
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x111827); // Tailwind gray-900
+
+            // Grid & Axes helper
+            const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
+            gridHelper.position.y = -2;
+            scene.add(gridHelper);
+            
+            const axesHelper = new THREE.AxesHelper(5);
+            scene.add(axesHelper);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 10, 20);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            container.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+
+            window.addEventListener('resize', onWindowResize);
+            animate();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // --- CUSTOM PCD BINARY PARSER ---
+        // Phân tích header linh hoạt, tự động tìm offset của x, y, z, reflectance
+        function parsePCD(arrayBuffer) {
+            const uint8 = new Uint8Array(arrayBuffer);
+            
+            // Đọc tối đa 10000 bytes đầu tiên để tìm Header
+            const maxHeaderLen = Math.min(10000, uint8.length);
+            let headerString = "";
+            for(let i=0; i<maxHeaderLen; i++) {
+                headerString += String.fromCharCode(uint8[i]);
+            }
+
+            // Dùng Regex tìm dòng DATA (Bỏ qua các khoảng trắng thừa trước dấu xuống dòng)
+            const dataMatch = headerString.match(/DATA\s+(ascii|binary)[^\n]*\n/);
+            
+            if (!dataMatch) {
+                throw new Error("Không tìm thấy dòng DATA trong Header. Định dạng có thể bị lỗi.");
+            }
+
+            const dataStart = dataMatch.index + dataMatch[0].length;
+            const headerText = headerString.substring(0, dataMatch.index + dataMatch[0].length);
+
+            const lines = headerText.split('\n').map(l => l.trim());
+            let header = { size: [], type: [], count: [] };
+
+            for (let line of lines) {
+                if (line.startsWith('FIELDS')) header.fields = line.split(' ').slice(1);
+                if (line.startsWith('SIZE')) header.size = line.split(' ').slice(1).map(Number);
+                if (line.startsWith('TYPE')) header.type = line.split(' ').slice(1);
+                if (line.startsWith('COUNT')) header.count = line.split(' ').slice(1).map(Number);
+                if (line.startsWith('POINTS')) header.points = parseInt(line.split(' ')[1]);
+                if (line.startsWith('DATA')) header.dataType = line.split(' ')[1];
+            }
+
+            document.getElementById('info-points').innerText = header.points.toLocaleString('vi-VN');
+            document.getElementById('info-type').innerText = header.dataType.toUpperCase();
+
+            // Tính toán byte offset cho mỗi trường
+            let rowSize = 0;
+            let offsetX = -1, offsetY = -1, offsetZ = -1, offsetRefl = -1;
+            let reflSize = 0, reflType = '';
+
+            for (let i = 0; i < header.fields.length; i++) {
+                const fieldSize = header.size[i] * header.count[i];
+                const fieldName = header.fields[i].toLowerCase();
+                
+                if (fieldName === 'x') offsetX = rowSize;
+                if (fieldName === 'y') offsetY = rowSize;
+                if (fieldName === 'z') offsetZ = rowSize;
+                if (fieldName === 'reflectance' || fieldName === 'intensity') {
+                    offsetRefl = rowSize;
+                    reflSize = header.size[i];
+                    reflType = header.type[i];
+                }
+                rowSize += fieldSize;
+            }
+
+            const positions = new Float32Array(header.points * 3);
+            const reflectances = new Float32Array(header.points);
+            let minZ = Infinity, maxZ = -Infinity;
+            let minRefl = Infinity, maxRefl = -Infinity;
+
+            if (header.dataType === 'binary') {
+                const dataView = new DataView(arrayBuffer, dataStart);
+                for (let i = 0; i < header.points; i++) {
+                    // Cần cẩn thận check buffer overread
+                    if (dataStart + i * rowSize + rowSize > arrayBuffer.byteLength) break;
+
+                    const base = i * rowSize;
+                    const x = dataView.getFloat32(base + offsetX, true);
+                    const y = dataView.getFloat32(base + offsetY, true);
+                    const z = dataView.getFloat32(base + offsetZ, true);
+
+                    positions[i*3] = x;
+                    positions[i*3+1] = y;
+                    positions[i*3+2] = z;
+
+                    if (z < minZ) minZ = z;
+                    if (z > maxZ) maxZ = z;
+
+                    let refl = 0;
+                    if (offsetRefl !== -1) {
+                        if (reflSize === 2 && reflType === 'U') refl = dataView.getUint16(base + offsetRefl, true);
+                        else if (reflSize === 1 && reflType === 'U') refl = dataView.getUint8(base + offsetRefl);
+                        else if (reflSize === 4 && reflType === 'F') refl = dataView.getFloat32(base + offsetRefl, true);
+                        else if (reflSize === 2 && reflType === 'I') refl = dataView.getInt16(base + offsetRefl, true);
+                    }
+                    reflectances[i] = refl;
+                    if (refl < minRefl) minRefl = refl;
+                    if (refl > maxRefl) maxRefl = refl;
+                }
+            } else {
+                // Parse ASCII (Dự phòng)
+                const textDecoder = new TextDecoder('utf-8');
+                const asciiText = textDecoder.decode(new Uint8Array(arrayBuffer, dataStart));
+                const asciiLines = asciiText.split('\n');
+                const idxX = header.fields.indexOf('x');
+                const idxY = header.fields.indexOf('y');
+                const idxZ = header.fields.indexOf('z');
+                const idxRefl = header.fields.indexOf('reflectance') > -1 ? header.fields.indexOf('reflectance') : header.fields.indexOf('intensity');
+
+                for (let i = 0; i < header.points; i++) {
+                    if (!asciiLines[i]) break;
+                    const parts = asciiLines[i].trim().split(/\s+/);
+                    const x = parseFloat(parts[idxX]);
+                    const y = parseFloat(parts[idxY]);
+                    const z = parseFloat(parts[idxZ]);
+                    positions[i*3] = x;
+                    positions[i*3+1] = y;
+                    positions[i*3+2] = z;
+                    
+                    if (z < minZ) minZ = z;
+                    if (z > maxZ) maxZ = z;
+
+                    if (idxRefl !== -1) {
+                        const refl = parseFloat(parts[idxRefl]);
+                        reflectances[i] = refl;
+                        if (refl < minRefl) minRefl = refl;
+                        if (refl > maxRefl) maxRefl = refl;
+                    }
+                }
+            }
+
+            return { positions, reflectances, minZ, maxZ, minRefl, maxRefl, points: header.points };
+        }
+
+        // --- COLORING LOGIC ---
+        function updateColors(mode) {
+            if (!parsedData || !pointCloud) return;
+            const { positions, reflectances, minZ, maxZ, minRefl, maxRefl, points } = parsedData;
+            
+            const colors = new Float32Array(points * 3);
+            const colorObj = new THREE.Color();
+
+            for (let i = 0; i < points; i++) {
+                if (mode === 'z') {
+                    // Color map Turbo/Jet-like dựa trên Z height
+                    const z = positions[i*3 + 2];
+                    const range = maxZ - minZ || 1;
+                    let norm = (z - minZ) / range;
+                    colorObj.setHSL((1.0 - norm) * 0.7, 1.0, 0.5); // Red to Blue
+                } 
+                else if (mode === 'reflectance') {
+                    // Color map trắng đen hoặc nhiệt cho độ phản xạ
+                    const refl = reflectances[i];
+                    const range = maxRefl - minRefl || 1;
+                    // Log scale thường nhìn rõ phản xạ lidar hơn
+                    let norm = Math.pow((refl - minRefl) / range, 0.5); 
+                    colorObj.setRGB(norm, norm, norm + 0.2); // Sáng dần
+                }
+                else {
+                    // Solid White
+                    colorObj.setRGB(1, 1, 1);
+                }
+
+                colors[i*3] = colorObj.r;
+                colors[i*3+1] = colorObj.g;
+                colors[i*3+2] = colorObj.b;
+            }
+
+            pointCloud.geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            pointCloud.geometry.attributes.color.needsUpdate = true;
+            
+            if (mode === 'solid') pointCloud.material.vertexColors = false;
+            else pointCloud.material.vertexColors = true;
+            
+            pointCloud.material.needsUpdate = true;
+        }
+
+        // --- LOAD & DISPLAY LOGIC ---
+        function handleFile(file) {
+            dropZone.classList.add('hidden');
+            loadingScreen.classList.remove('hidden');
+
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                try {
+                    const arrayBuffer = e.target.result;
+                    parsedData = parsePCD(arrayBuffer);
+
+                    // Xóa PC cũ nếu có
+                    if (pointCloud) {
+                        scene.remove(pointCloud);
+                        pointCloud.geometry.dispose();
+                        pointCloud.material.dispose();
+                    }
+
+                    const geometry = new THREE.BufferGeometry();
+                    geometry.setAttribute('position', new THREE.BufferAttribute(parsedData.positions, 3));
+
+                    const material = new THREE.PointsMaterial({
+                        size: parseFloat(sizeSlider.value),
+                        vertexColors: true,
+                        sizeAttenuation: true
+                    });
+
+                    pointCloud = new THREE.Points(geometry, material);
+                    
+                    // Xoay trục mặc định (Lidar thường có Z là Up, hoặc X là forward)
+                    // Thiết lập -90 độ trục X để khớp góc nhìn thông dụng nếu cần, tạm thời để mặc định.
+                    
+                    scene.add(pointCloud);
+                    updateColors(colorMode.value);
+
+                    // Focus Camera
+                    geometry.computeBoundingSphere();
+                    const center = geometry.boundingSphere.center;
+                    const radius = geometry.boundingSphere.radius;
+
+                    controls.target.copy(center);
+                    camera.position.set(center.x, center.y + radius * 0.5, center.z + radius * 1.5);
+                    controls.update();
+
+                    loadingScreen.classList.add('hidden');
+                    controlsPanel.classList.remove('hidden');
+
+                } catch (error) {
+                    console.error(error);
+                    alert("Có lỗi khi đọc file PCD: " + error.message);
+                    loadingScreen.classList.add('hidden');
+                    dropZone.classList.remove('hidden');
+                }
+            };
+            reader.onerror = () => {
+                alert("Không thể đọc file!");
+                loadingScreen.classList.add('hidden');
+                dropZone.classList.remove('hidden');
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        // --- EVENT LISTENERS ---
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files.length > 0) handleFile(e.target.files[0]);
+        });
+
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.firstElementChild.classList.add('border-white', 'bg-gray-700/80');
+        });
+
+        dropZone.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            dropZone.firstElementChild.classList.remove('border-white', 'bg-gray-700/80');
+        });
+
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.firstElementChild.classList.remove('border-white', 'bg-gray-700/80');
+            if (e.dataTransfer.files.length > 0) {
+                const file = e.dataTransfer.files[0];
+                if (file.name.toLowerCase().endsWith('.pcd')) handleFile(file);
+                else alert("Vui lòng thả file có đuôi .pcd");
+            }
+        });
+
+        // UI Controls
+        sizeSlider.addEventListener('input', (e) => {
+            sizeVal.innerText = e.target.value;
+            if (pointCloud) {
+                pointCloud.material.size = parseFloat(e.target.value);
+            }
+        });
+
+        colorMode.addEventListener('change', (e) => {
+            updateColors(e.target.value);
+        });
+
+        document.getElementById('btn-reset-cam').addEventListener('click', () => {
+            if (pointCloud) {
+                const center = pointCloud.geometry.boundingSphere.center;
+                const radius = pointCloud.geometry.boundingSphere.radius;
+                controls.target.copy(center);
+                // Đặt góc nhìn Top-Down (nhìn thẳng từ trên trục Z xuống giống ảnh)
+                camera.position.set(center.x, center.y, center.z + radius * 1.5);
+                controls.update();
+            }
+        });
+
+        document.getElementById('btn-close').addEventListener('click', () => {
+            if (pointCloud) {
+                scene.remove(pointCloud);
+                pointCloud.geometry.dispose();
+                pointCloud.material.dispose();
+                pointCloud = null;
+                parsedData = null;
+            }
+            controlsPanel.classList.add('hidden');
+            dropZone.classList.remove('hidden');
+            fileInput.value = ""; // Reset input
+        });
+
+        // Khởi chạy 3D
+        init();
+
+    </script>
+</body>
+</html>

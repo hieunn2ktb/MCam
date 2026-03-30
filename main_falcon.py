@@ -177,23 +177,62 @@ def process_yuv_image(bin_path, frame_idx, output_dir_img, output_dir_yuv, filen
     # Kích thước file YUV frame: Header (64) + W*H*2 (UYVY = 2 bytes/pixel)
     frame_data_size = IMG_WIDTH * IMG_HEIGHT * 2
     total_frame_size = YUV_HEADER_SIZE + frame_data_size
+
+    os.makedirs(output_dir_img, exist_ok=True)
+    os.makedirs(output_dir_yuv, exist_ok=True)
     
+    if not os.path.exists(bin_path):
+        print(f"    [Image] Error: YUV file not found: {bin_path}")
+        return None
+
+    file_size = os.path.getsize(bin_path)
+    frame_offset = frame_idx * total_frame_size
+    if frame_offset + YUV_HEADER_SIZE > file_size:
+        print(
+            f"    [Image] Error: Frame index {frame_idx} is out of file range for "
+            f"{os.path.basename(bin_path)} | offset={frame_offset} file_size={file_size}"
+        )
+        return None
+
     with open(bin_path, 'rb') as f:
         # Seek đến đúng vị trí frame cần lấy
-        f.seek(frame_idx * total_frame_size)
+        f.seek(frame_offset)
         
         # 1. Đọc Header để lấy Frame Count [cite: 112]
         header_data = f.read(YUV_HEADER_SIZE)
+        if len(header_data) != YUV_HEADER_SIZE:
+            print(
+                f"    [Image] Error: Cannot read full YUV header for {os.path.basename(bin_path)} "
+                f"at frame {frame_idx} | expected={YUV_HEADER_SIZE} got={len(header_data)}"
+            )
+            return None
         # FRCMR:**** (start at 0), Frame count uint32 at offset 13 (little endian) [cite: 122]
-        frame_count = struct.unpack('<I', header_data[13:17])[0]
+        try:
+            frame_count = struct.unpack('<I', header_data[13:17])[0]
+        except struct.error as e:
+            print(
+                f"    [Image] Error: Cannot unpack frame count from YUV header for "
+                f"{os.path.basename(bin_path)} at frame {frame_idx}: {e}"
+            )
+            return None
         
         # 2. Đọc Active Image Data
         raw_data = f.read(frame_data_size)
+        if len(raw_data) != frame_data_size:
+            print(
+                f"    [Image] Error: Incomplete YUV frame data for {os.path.basename(bin_path)} "
+                f"at frame {frame_idx} | expected={frame_data_size} got={len(raw_data)}"
+            )
+            return None
         
         # 3. Lưu Raw YUV (.bin) vào folder 'yuv' [cite: 62]
         yuv_out_path = os.path.join(output_dir_yuv, f"{filename_prefix}.bin")
-        with open(yuv_out_path, 'wb') as f_out:
-            f_out.write(raw_data)
+        try:
+            with open(yuv_out_path, 'wb') as f_out:
+                f_out.write(raw_data)
+        except Exception as e:
+            print(f"    [Image] Error: Cannot write raw YUV file {yuv_out_path}: {e}")
+            return None
             
         # 4. Convert sang RGB và lưu PNG vào folder 'img' [cite: 61]
         # Format UYVY: U0 Y0 V0 Y1
@@ -208,14 +247,36 @@ def process_yuv_image(bin_path, frame_idx, output_dir_img, output_dir_yuv, filen
         v_raw = np_data[2::4]
         
         # Phóng to U và V để khớp kích thước với Y
-        u_full = np.repeat(u_raw, 2).reshape((IMG_HEIGHT, IMG_WIDTH))
-        v_full = np.repeat(v_raw, 2).reshape((IMG_HEIGHT, IMG_WIDTH))
-        y_full = y_raw.reshape((IMG_HEIGHT, IMG_WIDTH))
+        try:
+            u_full = np.repeat(u_raw, 2).reshape((IMG_HEIGHT, IMG_WIDTH))
+            v_full = np.repeat(v_raw, 2).reshape((IMG_HEIGHT, IMG_WIDTH))
+            y_full = y_raw.reshape((IMG_HEIGHT, IMG_WIDTH))
+        except ValueError as e:
+            print(
+                f"    [Image] Error: Cannot reshape YUV frame for {os.path.basename(bin_path)} "
+                f"at frame {frame_idx}: {e}"
+            )
+            return None
         
         img_rgb = yuv_to_rgb_custom(y_full, u_full, v_full)
         
         png_out_path = os.path.join(output_dir_img, f"{filename_prefix}.png")
-        cv2.imwrite(png_out_path, img_rgb)
+        try:
+            imwrite_ok = cv2.imwrite(png_out_path, img_rgb)
+        except Exception as e:
+            print(f"    [Image] Error: cv2.imwrite raised for {png_out_path}: {e}")
+            return None
+
+        if not imwrite_ok:
+            print(
+                f"    [Image] Error: cv2.imwrite returned False for {png_out_path} "
+                f"(shape={img_rgb.shape}, dtype={img_rgb.dtype})"
+            )
+            return None
+
+        if not os.path.exists(png_out_path):
+            print(f"    [Image] Error: cv2.imwrite reported success but file not found: {png_out_path}")
+            return None
         
         return frame_count
 def list_sequences(input_root: str):
@@ -888,6 +949,13 @@ def main(start_idx, step_count, input_dir, output_dir, params, max_frames=None):
         filename_prefix = f"{current_idx:06d}"
         print(f"Processing frame: {filename_prefix}...")
 
+        shared_output_prefix = filename_prefix
+        if ref_timestamp is not None:
+            shared_output_prefix = "{:.6f}".format(ref_timestamp)
+            if lidar_cache_ts is not None and len(lidar_cache_ts) > 0:
+                idx_l_preview = int(np.abs(lidar_cache_ts - ref_timestamp).argmin())
+                shared_output_prefix = "{:.6f}".format(lidar_cache_ts[idx_l_preview])
+
         # 1. Xử lý YUV & Image
         target_ts = None
         frame_count_val = None
@@ -899,6 +967,10 @@ def main(start_idx, step_count, input_dir, output_dir, params, max_frames=None):
 
             yuv_timestamps = load_timestamps(ts_file)
             if current_idx >= len(yuv_timestamps):
+                print(
+                    f"    [Image] Skip: Frame index {current_idx} vuot so timestamp "
+                    f"cua {os.path.basename(ts_file)} | total_timestamps={len(yuv_timestamps)}"
+                )
                 continue
             
             # Trích xuất phần tên cam đúng cách (vd FRCMR_IMG_FR_UYVY_2026..) để lưu
@@ -910,18 +982,32 @@ def main(start_idx, step_count, input_dir, output_dir, params, max_frames=None):
                 cam_tag = "IMG_UNKNOWN"
             
             # Sửa định dạng ảnh xuất ra là IMG_FR thay vì nguyên cái file name
-            filename_prefix_cam = f"{filename_prefix}_{cam_tag}_"
+            filename_prefix_cam = f"{shared_output_prefix}_{cam_tag}_"
 
-            ffc = process_yuv_image(
-                yuv_bin, 
-                current_idx, 
-                os.path.join(target_dir, 'img'), 
-                os.path.join(target_dir, 'yuv'), 
-                filename_prefix_cam
+            try:
+                ffc = process_yuv_image(
+                    yuv_bin, 
+                    current_idx, 
+                    os.path.join(target_dir, 'img'), 
+                    os.path.join(target_dir, 'yuv'), 
+                    filename_prefix_cam
+                    )
+            except Exception as e:
+                print(
+                    f"    [Image] Error: Unexpected failure while exporting PNG from "
+                    f"{os.path.basename(yuv_bin)} at frame {current_idx}: {e}"
                 )
-            if "IMG_FR_" in cam_tag:
+                ffc = None
+
+            if ffc is None:
+                print(
+                    f"    [Image] Skip: Khong xuat duoc anh PNG cho "
+                    f"{os.path.basename(yuv_bin)} frame {current_idx}"
+                )
+                continue
+            if cam_tag == "IMG_FR":
                 frame_count_val = ffc
-            if target_ts is None or "IMG_FR_" in cam_tag:
+            if target_ts is None or cam_tag == "IMG_FR":
                 target_ts = yuv_timestamps[current_idx]
 
         if target_ts is None:
@@ -932,10 +1018,11 @@ def main(start_idx, step_count, input_dir, output_dir, params, max_frames=None):
         
 
         # 2. Xử lý Lidar (Sync theo Nearest Neighbor)
+        pcd_filename = shared_output_prefix
         if lidar_files and lidar_ts_files:
             # Tìm timestamp Lidar gần nhất với ảnh hiện tại
             l_ts_to_cut = target_ts
-            pcd_filename = filename_prefix
+            pcd_filename = shared_output_prefix
 
             if lidar_cache_ts is not None and len(lidar_cache_ts) > 0:
                 idx_l = int(np.abs(lidar_cache_ts - target_ts).argmin())
@@ -1025,16 +1112,16 @@ def main(start_idx, step_count, input_dir, output_dir, params, max_frames=None):
             proj_out_dir = os.path.join(target_dir, 'proj_img')
             os.makedirs(proj_out_dir, exist_ok=True)
             for cam_tag in ["IMG_FR"]:
-                png_path = os.path.join(target_dir, 'img', f"{filename_prefix}_{cam_tag}_.png")
+                png_path = os.path.join(target_dir, 'img', f"{shared_output_prefix}_{cam_tag}_.png")
                 
                 # Chiếu PCD
-                pcd_path = os.path.join(target_dir, 'pcd', f"{filename_prefix}.pcd")
-                out_path_pcd = os.path.join(proj_out_dir, f"{filename_prefix}_proj_pcd.png")
+                pcd_path = os.path.join(target_dir, 'pcd', f"UpperLidar_{pcd_filename}.pcd")
+                out_path_pcd = os.path.join(proj_out_dir, f"{shared_output_prefix}_proj_pcd.png")
                 project_pcd_to_image(pcd_path, png_path, calib_path, out_path_pcd)
                 
                 # Chiếu Radar
                 radar_bin = os.path.join(target_dir, 'radar', f"{filename_prefix}.bin")
-                out_path_radar = os.path.join(proj_out_dir, f"{filename_prefix}_proj_radar.png")
+                out_path_radar = os.path.join(proj_out_dir, f"{shared_output_prefix}_proj_radar.png")
                 # Truyền png nguyên gốc để overlay radar riêng, hoặc truyền out_path_pcd nếu muốn gộp chung overlay
                 project_radar_to_image(radar_bin, png_path, calib_path, out_path_radar)
 
